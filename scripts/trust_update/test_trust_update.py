@@ -1362,6 +1362,98 @@ class TestTrustUpdate(unittest.TestCase):
             (newer_ok / 'result.json').write_text(json.dumps({'action': 'update_trust', 'succeeded': True}))
             self.assertIsNone(capture_flow.find_resumable_capture(local_dir))
 
+    def test_libjit_stock_absent_preload_closed_loop_and_kit_rejection(self):
+        """纯原厂无 /etc/ld.so.preload 机身仅允许 libjit 闭环，kit 仍必须拒绝。"""
+        run_id = '11223344556677889900aabbccddeeff'
+        baseline = {
+            'location_id': 0x02140000,
+            'bus': 2,
+            'ports': [1, 4],
+            'pid': 0x0e0a,
+            'model': 'ILCE-7RM5',
+            'media': [],
+            'drivers': ['IOUSBMassStorageDriver'],
+        }
+        with tempfile.TemporaryDirectory(prefix='a7r5-stock-absent-') as tmp:
+            tmp_path = Path(tmp)
+
+            # 1) libjit 转存 + 清理闭环（/etc/ld.so.preload 与 /tmp/ld.so.preload 均缺失）
+            cap_pkg = tmp_path / 'cap-libjit'
+            cap_cfg = builder.build_capture_package(cap_pkg, 'libjit', run_id, baseline)
+            self.assertIn(b'/tmp/ld.so.preload', (cap_pkg / 'materials/capture.so').read_bytes())
+            self.assertIn(b'/tmp/ld.so.preload', (cap_pkg / 'materials/capture-cleanup.so').read_bytes())
+            cap_cfg['version_sha256'] = hashlib.sha256(CAPTURE_VER).hexdigest()
+            cap_cfg['loader_sha256'] = hashlib.sha256(CAPTURE_LDR).hexdigest()
+            cap_cfg['loader_bytes'] = len(CAPTURE_LDR)
+            (cap_pkg / 'config.json').write_text(json.dumps(cap_cfg))
+            cap_op = LibjitCaptureOperation(cap_pkg, sleep=lambda _: None)
+            cap_op.interface_checked(FakeDevice(0x0e0a, 2, [1, 4]), FakeInterface([129, 2], interface_class=8, subclass=6, protocol=80))
+            cap_op.interface_checked(FakeDevice(0x0336, 2, [1, 4]), FakeInterface([129, 2, 131, 4]))
+            cap_drv = CaptureStubDriver('libjit', run_id, cap_cfg, b'')
+            cap_drv.files.pop('/etc/ld.so.preload', None)
+            cap_out = tmp_path / 'cap-out'
+            cap_out.mkdir()
+            cap_report = {}
+            cap_op(cap_drv, cap_out, lambda ev, **kw: None, cap_report)
+            self.assertTrue(cap_op.safe_to_stop)
+            self.assertTrue(cap_report['capture_verified'])
+            self.assertTrue(cap_report['capture_cleanup_verified'])
+            self.assertEqual(cap_report['preload_baseline'], 'stock-absent')
+            self.assertEqual(cap_report['expected_preload_hex'], 'absent')
+
+            # 2) 若 /tmp/ld.so.preload 存在可读内容，libjit 必须拒绝
+            cap_drv_bad = CaptureStubDriver('libjit', run_id, cap_cfg, b'')
+            cap_drv_bad.files.pop('/etc/ld.so.preload', None)
+            cap_drv_bad.files['/tmp/ld.so.preload'] = b'/unexpected.so\n'
+            cap_op_bad = LibjitCaptureOperation(cap_pkg, sleep=lambda _: None)
+            cap_out_bad = tmp_path / 'cap-out-bad'
+            cap_out_bad.mkdir()
+            with self.assertRaisesRegex(ValueError, '/tmp/ld.so.preload'):
+                cap_op_bad(cap_drv_bad, cap_out_bad, lambda ev, **kw: None, {})
+
+            # 3) libjit 信任写入闭环（无 preload）
+            trust_pkg = tmp_path / 'trust-libjit'
+            trust_cfg = builder.build_package(trust_pkg, 'libjit', run_id, baseline, self.materials)
+            self.assertIn(b'/tmp/ld.so.preload', (trust_pkg / 'materials/libJit.so').read_bytes())
+            fake_ver = b'A7R5_TEST_VER_400\n'
+            fake_ldr = b'A7R5_TEST_LOADER'
+            trust_cfg['version_sha256'] = hashlib.sha256(fake_ver).hexdigest()
+            trust_cfg['loader_sha256'] = hashlib.sha256(fake_ldr).hexdigest()
+            trust_cfg['loader_bytes'] = len(fake_ldr)
+            (trust_pkg / 'config.json').write_text(json.dumps(trust_cfg))
+            trust_op = LibjitTrustOperation(trust_pkg, sleep=lambda _: None)
+            trust_op.interface_checked(FakeDevice(0x0e0a, 2, [1, 4]), FakeInterface([129, 2], interface_class=8, subclass=6, protocol=80))
+            trust_op.interface_checked(FakeDevice(0x0336, 2, [1, 4]), FakeInterface([129, 2, 131, 4]))
+            trust_drv = HashStubDriver('libjit', run_id, trust_cfg, self.materials, b'')
+            trust_drv.files['/version.txt'] = fake_ver
+            trust_drv.files['/usr/lib/libJiritsu.so'] = fake_ldr
+            trust_drv.files.pop('/etc/ld.so.preload', None)
+            trust_out = tmp_path / 'trust-out'
+            trust_out.mkdir()
+            trust_report = {}
+            trust_op(trust_drv, trust_out, lambda ev, **kw: None, trust_report)
+            self.assertTrue(trust_op.safe_to_stop)
+            self.assertTrue(trust_report['protocol_gate_passed'])
+            self.assertTrue(trust_report['native_write_complete'])
+            self.assertEqual(trust_report['preload_baseline'], 'stock-absent')
+
+            # 4) kit 在无 /etc/ld.so.preload 时必须继续拒绝
+            kit_pkg = tmp_path / 'cap-kit'
+            kit_cfg = builder.build_capture_package(kit_pkg, 'kit', run_id, baseline)
+            kit_cfg['version_sha256'] = hashlib.sha256(CAPTURE_VER).hexdigest()
+            kit_cfg['loader_sha256'] = hashlib.sha256(CAPTURE_LDR).hexdigest()
+            kit_cfg['loader_bytes'] = len(CAPTURE_LDR)
+            (kit_pkg / 'config.json').write_text(json.dumps(kit_cfg))
+            kit_op = KitCaptureOperation(kit_pkg, sleep=lambda _: None)
+            kit_drv = CaptureStubDriver('kit', run_id, kit_cfg, b'')
+            kit_drv.files.pop('/etc/ld.so.preload', None)
+            kit_out = tmp_path / 'kit-out'
+            kit_out.mkdir()
+            from usb_session import FileResultError
+
+            with self.assertRaises(FileResultError):
+                kit_op(kit_drv, kit_out, lambda ev, **kw: None, {})
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

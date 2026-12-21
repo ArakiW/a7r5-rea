@@ -169,6 +169,8 @@ class _BaseOperation:
             self.control_prefix + '.state.new': 512,
             self.control_prefix + '.output': 32768,
         }
+        if self.config.get('engine') == 'libjit':
+            self.reads['/tmp/ld.so.preload'] = 4096
 
     def _select_guard_set(self):
         if self._select_guards is None:
@@ -255,6 +257,23 @@ class _BaseOperation:
                 continue
             raise ValueError(f'固定工作路径已有可读内容，停止执行：{path}')
 
+    def _assert_absent_preload(self, channel, label, message):
+        for suffix, path in (('etc', '/etc/ld.so.preload'), ('tmp', '/tmp/ld.so.preload')):
+            try:
+                self._read(channel, f'{label}-{suffix}', path)
+            except FileResultError as error:
+                if error.result != 0x10000006:
+                    raise
+                continue
+            raise ValueError(message)
+
+    def _assert_preload_unchanged(self, channel, label, baseline_bytes, message):
+        if baseline_bytes is None:
+            self._assert_absent_preload(channel, label, message)
+            return
+        if self._read(channel, label, '/etc/ld.so.preload') != baseline_bytes:
+            raise ValueError(message)
+
     def _verify_base_files(self, channel):
         ver = self._read(channel, 'version', '/version.txt')
         if hashlib.sha256(ver).hexdigest() != self.config['version_sha256']:
@@ -262,7 +281,18 @@ class _BaseOperation:
         loader = self._read(channel, 'loader', '/usr/lib/libJiritsu.so')
         if hashlib.sha256(loader).hexdigest() != self.config['loader_sha256']:
             raise ValueError('机内加载库 (/usr/lib/libJiritsu.so) 摘要不符')
-        baseline = self._read(channel, 'preload-before', '/etc/ld.so.preload')
+        try:
+            baseline = self._read(channel, 'preload-before', '/etc/ld.so.preload')
+        except FileResultError as error:
+            if self.config.get('engine') == 'libjit' and error.result == 0x10000006:
+                try:
+                    self._read(channel, 'preload-before-tmp', '/tmp/ld.so.preload')
+                except FileResultError as tmp_error:
+                    if tmp_error.result != 0x10000006:
+                        raise
+                    return 'stock-absent', None
+                raise ValueError('机内 /tmp/ld.so.preload 已有可读内容，拒绝按纯原厂无 preload 模式执行')
+            raise
         for name, hex_str in self.config['preload_baselines']:
             if baseline == bytes.fromhex(hex_str):
                 return name, baseline
@@ -409,8 +439,7 @@ class _BaseTrustOperation(_BaseOperation):
         if len(raw_sectors) != self.logical_write_bytes or bytes(raw_sectors) != expected_sectors:
             raise ValueError(f'{self.patch_count} 扇区完整回读不符')
 
-        if self._read(channel, 'preload-after', '/etc/ld.so.preload') != baseline_bytes:
-            raise ValueError('/etc/ld.so.preload 未保持或未准确还原')
+        self._assert_preload_unchanged(channel, 'preload-after', baseline_bytes, '/etc/ld.so.preload 未保持或未准确还原')
         if self._read(channel, 'state-repeat', self.control_prefix + '.state') != terminal:
             raise ValueError('终态复核不一致')
 
@@ -462,8 +491,7 @@ class LibjitTrustOperation(_BaseTrustOperation):
             *[self.control_prefix + s for s in ('.claim', '.state', '.state.new', '.output')],
         ]
         self._check_candidates_absent(channel, log, candidates)
-        if self._read(channel, 'preload-before-upload', '/etc/ld.so.preload') != baseline_bytes:
-            raise ValueError('上传前 /etc/ld.so.preload 发生变化')
+        self._assert_preload_unchanged(channel, 'preload-before-upload', baseline_bytes, '上传前 /etc/ld.so.preload 发生变化')
 
         self._put(channel, self.ticket_path, self.ticket, report, 'ticket')
         if self._read(channel, 'ticket-readback', self.ticket_path) != self.ticket:
@@ -640,8 +668,7 @@ class _BaseCaptureOperation(_BaseOperation):
 
         if total != self.partition_bytes or download_hash.hexdigest() != digest:
             raise ValueError('本机下载镜像长度或摘要与机内整分区摘要不符')
-        if self._read(channel, 'preload-after-dump', '/etc/ld.so.preload') != baseline_bytes:
-            raise ValueError('转存后 /etc/ld.so.preload 发生变化')
+        self._assert_preload_unchanged(channel, 'preload-after-dump', baseline_bytes, '转存后 /etc/ld.so.preload 发生变化')
         if self._read(channel, 'state-repeat-dump', self.control_prefix + '.state') != terminal:
             raise ValueError('转存终态复核不一致')
         self._fsync_output()
@@ -654,7 +681,7 @@ class _BaseCaptureOperation(_BaseOperation):
             capture_sha256=digest,
             capture_bytes=total,
             partition_writes=0,
-            expected_preload_hex=baseline_bytes.hex(),
+            expected_preload_hex=baseline_bytes.hex() if baseline_bytes is not None else 'absent',
         )
 
     def _trigger_libjit_payload(self, channel, ticket_path, ticket, payload, report, *, label):
@@ -746,8 +773,7 @@ class _BaseCaptureOperation(_BaseOperation):
             *[self.control_prefix + s for s in ('.claim', '.state', '.state.new', '.output')],
         ]
         self._check_candidates_absent(channel, log, candidates)
-        if self._read(channel, 'preload-before-dump', '/etc/ld.so.preload') != baseline_bytes:
-            raise ValueError('转存前 /etc/ld.so.preload 发生变化')
+        self._assert_preload_unchanged(channel, 'preload-before-dump', baseline_bytes, '转存前 /etc/ld.so.preload 发生变化')
 
         self._upload_trigger(channel, baseline_name, baseline_bytes, log, report, stage='capture')
         terminal, size = self._wait_terminal(channel, self.control_prefix, 'capture', report, CAPTURE_FAILURES)
@@ -771,8 +797,7 @@ class _BaseCaptureOperation(_BaseOperation):
         digest = self.capture_sha256
         if not report.get('capture_verified') or not digest:
             raise PermissionError('本机转存未通过校验，禁止清理机内 RAM 副本')
-        if self._read(channel, 'preload-before-cleanup', '/etc/ld.so.preload') != baseline_bytes:
-            raise ValueError('清理前 /etc/ld.so.preload 发生变化')
+        self._assert_preload_unchanged(channel, 'preload-before-cleanup', baseline_bytes, '清理前 /etc/ld.so.preload 发生变化')
 
         self._upload_trigger(channel, baseline_name, baseline_bytes, log, report, stage='cleanup')
         terminal, size = self._wait_terminal(
@@ -785,8 +810,7 @@ class _BaseCaptureOperation(_BaseOperation):
         ).encode('ascii')
         if data != expected or len(data) != size:
             raise ValueError('机内 RAM 副本清理回执不符')
-        if self._read(channel, 'preload-after-cleanup', '/etc/ld.so.preload') != baseline_bytes:
-            raise ValueError('清理后 /etc/ld.so.preload 发生变化')
+        self._assert_preload_unchanged(channel, 'preload-after-cleanup', baseline_bytes, '清理后 /etc/ld.so.preload 发生变化')
         if self._read(channel, 'cleanup-state-repeat', self.cleanup_prefix + '.state') != terminal:
             raise ValueError('清理终态复核不一致')
 

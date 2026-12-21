@@ -336,6 +336,124 @@ def _verify_elf(so_path):
     return raw
 
 
+def _replace_once(text, old, new, label):
+    if text.count(old) != 1:
+        raise ValueError(f'{label} 源码前像不匹配（count={text.count(old)}）')
+    return text.replace(old, new, 1)
+
+
+def _prepare_libjit_capture_gate(build_dir):
+    src = (TRUST_SOURCES / 'capture_gate.c').read_text()
+    old = (
+        'static int capture_preload(char *out) {\n'
+        '    s64 n=bounded("/etc/ld.so.preload",out,4096);\n'
+        '    return (n==(s64)sizeof(PRELOAD_A)-1&&same(out,PRELOAD_A,n))||(n==(s64)sizeof(PRELOAD_B)-1&&same(out,PRELOAD_B,n))?(int)n:-1;\n'
+        '}'
+    )
+    new = (
+        'static int capture_preload_absent(s64 etc_rc) {\n'
+        '    char target[64],tmpbuf[64];\n'
+        '    if(etc_rc==-2)return bounded("/tmp/ld.so.preload",tmpbuf,sizeof(tmpbuf))==-2;\n'
+        '    if(etc_rc==-40){\n'
+        '        s64 ln=sc(78,AT_FDCWD,P("/etc/ld.so.preload"),P(target),sizeof(target),0,0);\n'
+        '        if(ln==18&&same(target,"/tmp/ld.so.preload",18))return bounded("/tmp/ld.so.preload",tmpbuf,sizeof(tmpbuf))==-2;\n'
+        '    }\n'
+        '    return 0;\n'
+        '}\n'
+        'static int capture_preload(char *out) {\n'
+        '    s64 n=bounded("/etc/ld.so.preload",out,4096);\n'
+        '    if(capture_preload_absent(n))return 0;\n'
+        '    return (n==(s64)sizeof(PRELOAD_A)-1&&same(out,PRELOAD_A,n))||(n==(s64)sizeof(PRELOAD_B)-1&&same(out,PRELOAD_B,n))?(int)n:-1;\n'
+        '}'
+    )
+    (build_dir / 'capture_gate.c').write_text(_replace_once(src, old, new, 'capture_gate.c'))
+
+
+def _prepare_libjit_capture_cleanup(build_dir):
+    src = (TRUST_SOURCES / 'capture_cleanup.c').read_text()
+    helper = (
+        'static int cleanup_preload_absent(s64 etc_rc){\n'
+        '    char target[64],tmpbuf[64];\n'
+        '    if(etc_rc==-2)return bounded("/tmp/ld.so.preload",tmpbuf,sizeof(tmpbuf))==-2;\n'
+        '    if(etc_rc==-40){\n'
+        '        s64 ln=sc(78,AT_FDCWD,P("/etc/ld.so.preload"),P(target),sizeof(target),0,0);\n'
+        '        if(ln==18&&same(target,"/tmp/ld.so.preload",18))return bounded("/tmp/ld.so.preload",tmpbuf,sizeof(tmpbuf))==-2;\n'
+        '    }\n'
+        '    return 0;\n'
+        '}\n'
+        'static int cleanup_body(char digest[65]){'
+    )
+    src = _replace_once(src, 'static int cleanup_body(char digest[65]){', helper, 'capture_cleanup.c(helper)')
+    src = _replace_once(
+        src,
+        '    n=bounded("/etc/ld.so.preload",preload,sizeof(preload));\n'
+        '    if(!((n==(s64)sizeof(PRELOAD_A)-1&&same(preload,PRELOAD_A,n))||\n'
+        '         (n==(s64)sizeof(PRELOAD_B)-1&&same(preload,PRELOAD_B,n))))return 61;',
+        '    n=bounded("/etc/ld.so.preload",preload,sizeof(preload));\n'
+        '    int preload_absent=cleanup_preload_absent(n);\n'
+        '    if(!(preload_absent||(n==(s64)sizeof(PRELOAD_A)-1&&same(preload,PRELOAD_A,n))||\n'
+        '         (n==(s64)sizeof(PRELOAD_B)-1&&same(preload,PRELOAD_B,n))))return 61;',
+        'capture_cleanup.c(before)',
+    )
+    src = _replace_once(
+        src,
+        '    m=bounded("/etc/ld.so.preload",again,sizeof(again));\n'
+        '    if(m!=n||!same(preload,again,n)){code=69;goto done;}',
+        '    m=bounded("/etc/ld.so.preload",again,sizeof(again));\n'
+        '    if(preload_absent?!cleanup_preload_absent(m):(m!=n||!same(preload,again,n))){code=69;goto done;}',
+        'capture_cleanup.c(after)',
+    )
+    (build_dir / 'capture_cleanup.c').write_text(src)
+
+
+def _prepare_libjit_native_gate(build_dir):
+    src = (TRUST_SOURCES / 'native_gate.c').read_text()
+    helper = (
+        'static int trust_preload_absent(s64 etc_rc)\n'
+        '{\n'
+        '    char target[64],tmpbuf[64];\n'
+        '    if(etc_rc==-2)return bounded("/tmp/ld.so.preload",tmpbuf,sizeof(tmpbuf))==-2;\n'
+        '    if(etc_rc==-40){\n'
+        '        s64 ln=sc(78,AT_FDCWD,P("/etc/ld.so.preload"),P(target),sizeof(target),0,0);\n'
+        '        if(ln==18&&!cmp(target,"/tmp/ld.so.preload",18))return bounded("/tmp/ld.so.preload",tmpbuf,sizeof(tmpbuf))==-2;\n'
+        '    }\n'
+        '    return 0;\n'
+        '}\n'
+        'static int native_task(int output)'
+    )
+    src = _replace_once(src, 'static int native_task(int output)', helper, 'native_gate.c(helper)')
+    src = _replace_once(
+        src,
+        '    s64 n=bounded("/etc/ld.so.preload",preload,sizeof(preload));\n'
+        '#if TRUST_FORCE_MODE\n'
+        '    if(!((n==(s64)sizeof(FORCE_PRELOAD_A)-1&&!cmp(preload,FORCE_PRELOAD_A,n))||\n'
+        '         (n==(s64)sizeof(FORCE_PRELOAD_B)-1&&!cmp(preload,FORCE_PRELOAD_B,n))))return 41;\n'
+        '#ifndef TRUST_PRECHECK_ONLY\n'
+        '    char before_preload[4096];int preload_length=(int)n;copy(before_preload,preload,n);\n'
+        '#endif',
+        '    s64 n=bounded("/etc/ld.so.preload",preload,sizeof(preload));\n'
+        '#if TRUST_FORCE_MODE\n'
+        '    int preload_absent=trust_preload_absent(n);\n'
+        '    if(!(preload_absent||(n==(s64)sizeof(FORCE_PRELOAD_A)-1&&!cmp(preload,FORCE_PRELOAD_A,n))||\n'
+        '         (n==(s64)sizeof(FORCE_PRELOAD_B)-1&&!cmp(preload,FORCE_PRELOAD_B,n))))return 41;\n'
+        '#ifndef TRUST_PRECHECK_ONLY\n'
+        '    char before_preload[4096];int preload_length=preload_absent?-2:(int)n;if(!preload_absent)copy(before_preload,preload,n);\n'
+        '#endif',
+        'native_gate.c(before)',
+    )
+    src = _replace_once(
+        src,
+        '        n=bounded("/etc/ld.so.preload",preload,sizeof(preload));\n'
+        '#if TRUST_FORCE_MODE\n'
+        '        if(n!=preload_length||cmp(preload,before_preload,n))code=51;',
+        '        n=bounded("/etc/ld.so.preload",preload,sizeof(preload));\n'
+        '#if TRUST_FORCE_MODE\n'
+        '        if(preload_absent?!trust_preload_absent(n):(n!=preload_length||cmp(preload,before_preload,n)))code=51;',
+        'native_gate.c(after)',
+    )
+    (build_dir / 'native_gate.c').write_text(src)
+
+
 def compile_trust_so(build_dir, engine, run_id, materials, *, restore_preload=None, fixture_target=None):
     """编译单个 AArch64 原生信任更新共享库并校验 ELF 属性。"""
     verify_toolchain()
@@ -349,7 +467,12 @@ def compile_trust_so(build_dir, engine, run_id, materials, *, restore_preload=No
         restore_preload=restore_preload,
         fixture_target=fixture_target,
     )
-    source = (TRUST_SOURCES / 'libjit-trust.c') if engine == 'libjit' else (HERE / 'kit-trust.c')
+    if engine == 'libjit':
+        _prepare_libjit_native_gate(build_dir)
+        source = build_dir / 'libjit-trust-wrapper.c'
+        source.write_text((TRUST_SOURCES / 'libjit-trust.c').read_text())
+    else:
+        source = HERE / 'kit-trust.c'
     out_so = build_dir / ('libJit.so' if engine == 'libjit' else f'kit-{run_id}.so')
     return _compile_aarch64_so(build_dir, source, out_so, label=engine)
 
@@ -457,6 +580,8 @@ def compile_capture_so(build_dir, engine, run_id, profile, *, restore_preload=No
     (build_dir / 'capture_config.h').write_text(
         ''.join(f'#define {k} {json.dumps(v)}\n' for k, v in capture_defs.items())
     )
+    if engine == 'libjit':
+        _prepare_libjit_capture_gate(build_dir)
     base_src = (TRUST_SOURCES / 'libjit-trust.c') if engine == 'libjit' else (HERE / 'kit-trust.c')
     old_marker = 'A7R5_TRUST_PRODUCTION_V2' if engine == 'libjit' else 'A7R5_TRUST_KIT_FORCE_V1'
     new_marker = 'A7R5_CAPTURE_READONLY_V6_RAM_256K' if engine == 'libjit' else 'A7R5_CAPTURE_KIT_READONLY_V2_RAM_256K'
@@ -502,6 +627,8 @@ def compile_cleanup_so(build_dir, engine, run_id, profile, *, restore_preload=No
     (build_dir / 'cleanup_config.h').write_text(
         ''.join(f'#define {k} {json.dumps(v)}\n' for k, v in cleanup_defs.items())
     )
+    if engine == 'libjit':
+        _prepare_libjit_capture_cleanup(build_dir)
     base_src = (TRUST_SOURCES / 'libjit-trust.c') if engine == 'libjit' else (HERE / 'kit-trust.c')
     old_marker = 'A7R5_TRUST_PRODUCTION_V2' if engine == 'libjit' else 'A7R5_TRUST_KIT_FORCE_V1'
     new_marker = 'A7R5_CAPTURE_CLEANUP_V3_RAM_256K' if engine == 'libjit' else 'A7R5_CAPTURE_KIT_CLEANUP_V2_RAM_256K'
