@@ -101,6 +101,14 @@ def _apply_failure_hint(result, exc):
         )
         result['recovery_hint'] = hint
         progress(hint)
+    failure = result.get('failure') or ''
+    if result.get('engine') == 'kit' and '/etc/ld.so.preload' in failure:
+        hint = (
+            '纯原厂 4.00 缺少 /etc/ld.so.preload 的机身不能使用 kit 引擎（按设计拒绝）：'
+            '请执行 update_trust.py --restore-only 恢复普通 MSC 后，改用 --engine libjit 重试'
+        )
+        result['engine_hint'] = hint
+        progress(hint)
 
 
 def _write_result(out_dir, result):

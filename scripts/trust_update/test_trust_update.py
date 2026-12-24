@@ -1119,6 +1119,26 @@ class TestTrustUpdate(unittest.TestCase):
             self.assertIn('--restore-only', res['recovery_hint'])
             self.assertIn('写入', res['recovery_hint'])
 
+    def test_kit_absent_preload_failure_emits_libjit_hint(self):
+        """kit 在纯原厂无 preload 机身上失败时，必须给出改用 libjit 的提示。"""
+        result = {
+            'engine': 'kit',
+            'failure': (
+                'CaptureGateError: 自动转存未通过安全门控：转存会话失败：'
+                'FileResultError: 读取文件失败：元数据查询失败（不证明文件不存在）（0x10000006）；'
+                '路径：/etc/ld.so.preload'
+            ),
+            'capture_report': {'failure': 'FileResultError', 'recovery_required': True},
+        }
+        update_trust._apply_failure_hint(result, RuntimeError('mock'))
+        self.assertIn('--restore-only', result['recovery_hint'])
+        self.assertIn('--engine libjit', result['engine_hint'])
+
+        libjit_result = dict(result, engine='libjit')
+        libjit_result.pop('engine_hint', None)
+        update_trust._apply_failure_hint(libjit_result, RuntimeError('mock'))
+        self.assertNotIn('engine_hint', libjit_result)
+
     def test_capture_restore_timeout_still_preserves_persisted_receipt(self):
         """转存落盘后若恢复普通 MSC 观察超时，result.json 仍须保留已落盘镜像与回执。"""
         class TimeoutRestoreHost:
