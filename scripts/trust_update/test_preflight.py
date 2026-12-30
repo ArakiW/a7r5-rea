@@ -107,18 +107,18 @@ class TestPreflight(unittest.TestCase):
                 self.assertIn('--check-only', result.stderr)
 
     def test_trust_launcher_forwards_auto_flow_options(self):
-        # 用只回显参数的解释器替身确认：默认 kit 全自动，显式 libjit 与转存参数原样下发。
+        # 用只回显参数的解释器替身确认：默认 libjit 全自动，显式 kit 与转存参数原样下发。
         fake_python = self.root / 'bin' / 'fake-python'
         fake_python.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@"\n')
         fake_python.chmod(0o755)
         env = {'A7R5_PYTHON': str(fake_python), 'PATH': '/usr/bin:/bin'}
         cases = (
-            ([], ['--engine', 'kit']),
+            ([], ['--engine', 'libjit']),
             (['libjit'], ['--engine', 'libjit']),
             (['kit'], ['--engine', 'kit']),
-            (['--capture-only'], ['--engine', 'kit', '--capture-only']),
+            (['--capture-only'], ['--engine', 'libjit', '--capture-only']),
             (['libjit', '--capture-timeout', '420'], ['--engine', 'libjit', '--capture-timeout', '420']),
-            (['--preimage', '/tmp/cnflasha1.img'], ['--engine', 'kit', '--preimage', '/tmp/cnflasha1.img']),
+            (['--preimage', '/tmp/cnflasha1.img'], ['--engine', 'libjit', '--preimage', '/tmp/cnflasha1.img']),
         )
         for args, expected in cases:
             with self.subTest(args=args):

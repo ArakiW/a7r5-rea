@@ -23,7 +23,7 @@ A fork of [`Liwenru88/a7r5-rea`](https://github.com/Liwenru88/a7r5-rea) serving 
 |---|---|
 | **1. Pure Stock v4.00 Trust-Update Fix (Issue #4, Hardware Verified)** | ✅ Fixes safety-gate rejections on untouched stock v4.00 A7R V bodies when running `scripts/trust_update/update_trust.py`, where `/etc/ld.so.preload` is either absent (`ENOENT`) or a dangling symlink pointing to an absent `/tmp/ld.so.preload` (`ELOOP`):<br>• Updates in-camera `capture_gate.c`, `capture_cleanup.c`, and `native_gate.c` in [`scripts/trust_update/builder.py`](scripts/trust_update/builder.py) with strict `preload_absent` validation (never allows unknown preload libraries)<br>• Synchronizes host-side preload baseline and post-operation checks in [`scripts/trust_update/operations.py`](scripts/trust_update/operations.py)<br>• Adds offline unit test coverage in [`scripts/trust_update/test_trust_update.py`](scripts/trust_update/test_trust_update.py) (36/36 passing) |
 | **2. Direct Key Pairing with `ArakiW/sony-a7r5-custom-firmware`** | ✅ Shares the publicly authorized community research RSA-2048 signing identity shipped in `a7r5-dat-tool/keys/research-public.pem` (SHA-256 `7f65b296...858a`):<br>• Run the one-time **trust environment update** to install the research public key into `/dev/cnflasha1`<br>• Flash any custom `BODYDATA.DAT` built from [`ArakiW/sony-a7r5-custom-firmware`](https://github.com/ArakiW/sony-a7r5-custom-firmware) directly via SD card without repeating trust setup |
-| **3. Full Upstream Maintenance & Recovery Suite** | ✅ Retains all upstream tools intact:<br>• **One-Click Trust Update** (`scripts/trust_update/update_trust.py --engine kit`, zero writes to `/tmp/jiritsu/`, automatic `cnflasha1.img` backup with resume & dual SHA-256 verification)<br>• **RP2040-Zero RAM Fastboot Recovery & MODE5 Forced Flash/Downgrade** ([`a7r5-fastboot/`](a7r5-fastboot/README.md))<br>• **On-Demand Camera SSH** (`scripts/ssh_start/start_ssh.py`), **`/tmp/jiritsu/` FAT12 Cleaner** (`scripts/clean_jiritsu/clean_jiritsu.py`), and **DAT Unpack/Verify/Pack CLI** ([`a7r5-dat-tool/`](a7r5-dat-tool/README.md)) |
+| **3. Full Upstream Maintenance & Recovery Suite** | ✅ Retains all upstream tools intact:<br>• **One-Click Trust Update** (`scripts/trust_update/update_trust.py --engine libjit` is required on pure stock v4.00 bodies without a `/etc/ld.so.preload` baseline; bodies with an existing preload baseline may use `--engine kit` for zero `/tmp/jiritsu/` writes. Automatic `cnflasha1.img` backup with resume & dual SHA-256 verification)<br>• **RP2040-Zero RAM Fastboot Recovery & MODE5 Forced Flash/Downgrade** ([`a7r5-fastboot/`](a7r5-fastboot/README.md))<br>• **On-Demand Camera SSH** (`scripts/ssh_start/start_ssh.py`), **`/tmp/jiritsu/` FAT12 Cleaner** (`scripts/clean_jiritsu/clean_jiritsu.py`), and **DAT Unpack/Verify/Pack CLI** ([`a7r5-dat-tool/`](a7r5-dat-tool/README.md)) |
 
 ---
 
@@ -32,7 +32,7 @@ A fork of [`Liwenru88/a7r5-rea`](https://github.com/Liwenru88/a7r5-rea) serving 
 ```mermaid
 flowchart LR
     A["1. Host Setup<br/>Homebrew + uv + bootstrap.sh"] --> B["2. Connect Camera via USB (MSC)<br/>Stock v4.00 Body"]
-    B --> C["3. One-Time Trust Update<br/>update_trust.py --engine kit"]
+    B --> C["3. One-Time Trust Update<br/>update_trust.py --engine libjit"]
     C --> D["4. Build Custom Firmware<br/>ArakiW/sony-a7r5-custom-firmware"]
     D --> E["5. Copy BODYDATA.DAT (cp -X)<br/>Insert Slot 1 & In-Camera Update"]
     E -.->|"Recovery or Version Downgrade"| F["RP2040 RAM Fastboot<br/>1_enter → 2_activate → 3_trigger_sd_update"]
@@ -66,11 +66,19 @@ chmod 600 a7r5-dat-tool/keys/research-signing-private.pem
 # 1) Read-only precheck
 ./scripts/trust_update/一键更新信任环境.command --check-only --firmware-version 4.00
 
-# 2) Dump cnflasha1 backup & install research public key (kit engine: zero /tmp/jiritsu/ writes)
-.venv/bin/python -B scripts/trust_update/update_trust.py --engine kit
+# 2) Dump cnflasha1 backup & install research public key
+#    Pure stock v4.00 has no /etc/ld.so.preload baseline, so use libjit; the kit engine rejects it by design.
+#    The one-click launcher now defaults to libjit.
+.venv/bin/python -B scripts/trust_update/update_trust.py --engine libjit
 ```
 
 Keep the automatically saved `.local/trust-update-*/cnflasha1.img` backup safe on your Mac. If an interrupted session leaves the camera in `0336` service mode, run `.venv/bin/python -B scripts/trust_update/update_trust.py --restore-only`.
+
+If the capture download hits a USB timeout, the session is preserved and can be resumed without re-downloading completed chunks:
+
+```sh
+.venv/bin/python -B scripts/trust_update/update_trust.py --engine libjit --resume .local/trust-update-<timestamp>-<id>
+```
 
 ### 3. Build & Flash Custom Firmware
 

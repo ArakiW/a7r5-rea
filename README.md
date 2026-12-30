@@ -23,7 +23,7 @@
 |---|---|
 | **① 修复纯原厂 4.00 机身写入信任环境报错（Issue #4 修复，实机已验证）** | ✅ 彻底解决未刷过历史工具的纯原厂 4.00 A7R V 机身在执行 `scripts/trust_update/update_trust.py` 时因 `/etc/ld.so.preload` 不存在（`ENOENT`）或为指向不存在 `/tmp/ld.so.preload` 的悬空符号链接（`ELOOP`）而触发安全门控失败的问题：<br>• 在 [`scripts/trust_update/builder.py`](scripts/trust_update/builder.py) 中为机内 `capture_gate.c`、`capture_cleanup.c`、`native_gate.c` 增加精确的 `preload_absent` 判定（仅当 `/etc/ld.so.preload` 缺失或明确指向缺失的 `/tmp/ld.so.preload` 时视作干净基线，绝不放行任何未知预加载库）<br>• 在 [`scripts/trust_update/operations.py`](scripts/trust_update/operations.py) 同步主机端预加载基线校验与清理复核逻辑<br>• 在 [`scripts/trust_update/test_trust_update.py`](scripts/trust_update/test_trust_update.py) 新增对应离线单元测试覆盖（36/36 全绿） |
 | **② 与 `ArakiW/sony-a7r5-custom-firmware` 签名身份无缝打通** | ✅ 沿用本仓库经持有人授权随源码提供的公开社区研究签名身份（`a7r5-dat-tool/keys/research-public.pem`，SHA-256 `7f65b296...858a`）：<br>• 只需用本仓库执行一次 **信任环境写入**（将研究公钥写入 `/dev/cnflasha1`），即可直接通过 SD 卡刷入由 [`ArakiW/sony-a7r5-custom-firmware`](https://github.com/ArakiW/sony-a7r5-custom-firmware) 编译签名生成的自定义 `BODYDATA.DAT`<br>• 后续升级自定义固件或调整版本号时，**无需再次执行信任环境写入** |
-| **③ 完整保留全套安全刷写与救砖工具链** | ✅ 完整继承上游全套维护工具：<br>• **一键更新信任环境**（`scripts/trust_update/update_trust.py --engine kit`，零写入 `/tmp/jiritsu/`，自动只读转存 `cnflasha1.img` + 断点续传 + 双重 SHA-256 校验）<br>• **RP2040-Zero RAM Fastboot 救砖与 MODE5 强制升降级**（[`a7r5-fastboot/`](a7r5-fastboot/README.md)，支持花屏/无限重启救砖、版本号降级回刷，如 `4.54 → 0.00 → 4.11`）<br>• **一键按需启动相机 SSH**（`scripts/ssh_start/start_ssh.py`）、**一键清理 `/tmp/jiritsu/` FAT12 残留**（`scripts/clean_jiritsu/clean_jiritsu.py`）与 **DAT 容器加解密验签工具**（[`a7r5-dat-tool/`](a7r5-dat-tool/README.md)） |
+| **③ 完整保留全套安全刷写与救砖工具链** | ✅ 完整继承上游全套维护工具：<br>• **一键更新信任环境**（`scripts/trust_update/update_trust.py --engine libjit`，纯原厂 4.00 无 `/etc/ld.so.preload` 基线时必须使用；已有 preload 基线可用 `--engine kit`，零写入 `/tmp/jiritsu/`。自动只读转存 `cnflasha1.img` + 断点续传 + 双重 SHA-256 校验）<br>• **RP2040-Zero RAM Fastboot 救砖与 MODE5 强制升降级**（[`a7r5-fastboot/`](a7r5-fastboot/README.md)，支持花屏/无限重启救砖、版本号降级回刷，如 `4.54 → 0.00 → 4.11`）<br>• **一键按需启动相机 SSH**（`scripts/ssh_start/start_ssh.py`）、**一键清理 `/tmp/jiritsu/` FAT12 残留**（`scripts/clean_jiritsu/clean_jiritsu.py`）与 **DAT 容器加解密验签工具**（[`a7r5-dat-tool/`](a7r5-dat-tool/README.md)） |
 
 ---
 
@@ -32,7 +32,7 @@
 ```mermaid
 flowchart LR
     A["1. 准备环境<br/>Homebrew + uv + bootstrap.sh"] --> B["2. 相机接 USB (MSC)<br/>原厂 4.00 机身"]
-    B --> C["3. 仅首次：更新信任环境<br/>update_trust.py --engine kit"]
+    B --> C["3. 仅首次：更新信任环境<br/>update_trust.py --engine libjit"]
     C --> D["4. 编译自定义固件<br/>ArakiW/sony-a7r5-custom-firmware"]
     D --> E["5. 无 ._ 文件拷贝 BODYDATA.DAT<br/>插 SD 卡 Slot 1 机内升级"]
     E -.->|"若需降级版本号或救砖"| F["RP2040 RAM Fastboot<br/>1_enter → 2_activate → 3_trigger_sd_update"]
@@ -68,14 +68,18 @@ chmod 600 a7r5-dat-tool/keys/research-signing-private.pem
 # 1) 只读预检（不写入相机，确认 USB 与版本）
 ./scripts/trust_update/一键更新信任环境.command --check-only --firmware-version 4.00
 
-# 2) 全自动转存 cnflasha1 并写入研究公钥（推荐 kit 引擎，零写入 /tmp/jiritsu/）
-.venv/bin/python -B scripts/trust_update/update_trust.py --engine kit
+# 2) 全自动转存 cnflasha1 并写入研究公钥（纯原厂 4.00 无 /etc/ld.so.preload 基线必须用 libjit；
+#    kit 引擎在无 preload 基线的机身上会按设计拒绝。双击一键脚本现默认 libjit）
+.venv/bin/python -B scripts/trust_update/update_trust.py --engine libjit
 ```
 
 看到 `信任环境更新闭环完成，相机已恢复普通 MSC 模式` 后，机身即已永久信任该研究签名身份（同时本机 `.local/trust-update-*/cnflasha1.img` 会自动保留你的原机分区备份，请妥善保存！）。
 
 > 若执行中途异常中断、相机停留在 `0336` 服务模式，可执行：
 > `.venv/bin/python -B scripts/trust_update/update_trust.py --restore-only`
+
+> 若转存下载中途 USB 超时，现场会保留，可用 `--resume` 接续已完成分块，无需从头重下：
+> `.venv/bin/python -B scripts/trust_update/update_trust.py --engine libjit --resume .local/trust-update-<时间戳>-<id>`
 
 ### 3. 编译并刷入自定义固件
 
